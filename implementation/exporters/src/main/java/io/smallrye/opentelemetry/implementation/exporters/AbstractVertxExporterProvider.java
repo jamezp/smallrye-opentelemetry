@@ -12,11 +12,11 @@ import static io.smallrye.opentelemetry.implementation.exporters.OtlpExporterUti
 
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.util.Objects;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
-
-import jakarta.enterprise.inject.Instance;
-import jakarta.enterprise.inject.spi.CDI;
 
 import io.opentelemetry.sdk.autoconfigure.spi.ConfigProperties;
 import io.opentelemetry.sdk.common.export.GrpcSender;
@@ -25,13 +25,29 @@ import io.smallrye.common.annotation.Identifier;
 import io.smallrye.opentelemetry.senders.VertxGrpcSender;
 import io.smallrye.opentelemetry.senders.VertxHttpSender;
 import io.vertx.core.Vertx;
+import jakarta.enterprise.inject.Instance;
+import jakarta.enterprise.inject.spi.CDI;
 
 public abstract class AbstractVertxExporterProvider {
     private final String signalType;
     private final String exporterName;
 
     private static final Logger logger = Logger.getLogger(AbstractVertxExporterProvider.class.getName());
-    private static Vertx SUPPLIED_VERTX;
+    private static final Supplier<Vertx> DEFAULT_SUPPLIER = () -> Holder.VERTX_INSTANCE;
+    private static final Function<ConfigProperties, Vertx> CDI_CREATOR = config -> {
+        String cdiQualifier = config.getString(OTEL_EXPORTER_VERTX_CDI_QUALIFIER);
+        if (cdiQualifier != null && !cdiQualifier.isEmpty()) {
+            Instance<Vertx> vertxCDI = CDI.current().select(Vertx.class, Identifier.Literal.of(cdiQualifier));
+            if (vertxCDI != null && vertxCDI.isResolvable()) {
+                return vertxCDI.get();
+            } else {
+                logger.log(Level.WARNING, "The Vertx instance with CDI qualifier @Identifier(\"{0}\") is not resolvable.",
+                        cdiQualifier);
+            }
+        }
+        return DEFAULT_SUPPLIER.get();
+    };
+    private volatile static Function<ConfigProperties, Vertx> VERTX_CREATOR = CDI_CREATOR;
 
     public AbstractVertxExporterProvider(String signalType, String exporterName) {
         this.signalType = signalType;
@@ -51,8 +67,25 @@ public abstract class AbstractVertxExporterProvider {
      *
      * @param vertx the server-managed Vertx instance
      */
-    public static void withVertx(Vertx vertx) {
-        SUPPLIED_VERTX = vertx;
+    public synchronized static void withVertx(Vertx vertx) {
+        if (vertx == null) {
+            VERTX_CREATOR = CDI_CREATOR;
+        } else {
+            VERTX_CREATOR = (config) -> vertx;
+        }
+
+    }
+
+    /**
+     * Uses the creator to create the instance of {@link Vertx}.
+     * <p>
+     * The callee is responsible for the lifecycle of the Vert.x instance.
+     * </p>
+     *
+     * @param creator the creator used to create the {@link Vertx} instance
+     */
+    public synchronized static void withCreator(final Function<ConfigProperties, Vertx> creator) {
+        VERTX_CREATOR = Objects.requireNonNull(creator);
     }
 
     /**
@@ -63,21 +96,7 @@ public abstract class AbstractVertxExporterProvider {
      * @return the Vertx instance used by the exporter
      */
     Vertx getVertx(ConfigProperties config) {
-        if (SUPPLIED_VERTX != null) {
-            return SUPPLIED_VERTX;
-        }
-        String cdiQualifier = config.getString(OTEL_EXPORTER_VERTX_CDI_QUALIFIER);
-        if (cdiQualifier != null && !cdiQualifier.isEmpty()) {
-            Instance<Vertx> vertxCDI = CDI.current().select(Vertx.class, Identifier.Literal.of(cdiQualifier));
-            if (vertxCDI != null && vertxCDI.isResolvable()) {
-                return vertxCDI.get();
-            } else {
-                logger.log(Level.WARNING, "The Vertx instance with CDI qualifier @Identifier(\"{0}\") is not resolvable.",
-                        cdiQualifier);
-            }
-        }
-        logger.log(Level.INFO, "Create a new Vertx instance");
-        return Vertx.vertx();
+        return VERTX_CREATOR.apply(config);
     }
 
     protected GrpcSender createGrpcSender(ConfigProperties config, String grpcEndpointPath) throws URISyntaxException {
@@ -110,5 +129,9 @@ public abstract class AbstractVertxExporterProvider {
 
         return new IllegalArgumentException(String.format("Unsupported OTLP protocol %s specified. ", protocol) +
                 String.format("Please check the `%s` and/or '%s' properties", signalProperty, OTEL_EXPORTER_OTLP_ENDPOINT));
+    }
+
+    private static class Holder {
+        private static final Vertx VERTX_INSTANCE = Vertx.vertx();
     }
 }
